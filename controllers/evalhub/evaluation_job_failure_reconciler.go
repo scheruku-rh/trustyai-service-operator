@@ -334,7 +334,7 @@ func podUpdatePredicate(r *EvalHubEvaluationJobFailureReconciler) predicate.Pred
 			}
 			// Replay and rare creates where status already shows operator-only failure.
 			// Also pass through grace-gated pod states so the reconciler can schedule a requeue.
-			return podIndicatesOperatorOnlyFailure(newPod) ||
+			return podWasEvicted(newPod) || podIndicatesOperatorOnlyFailure(newPod) ||
 				podIsUnschedulable(newPod) ||
 				podMayBeVolumeMountStuck(newPod) ||
 				podHasImagePullBackOff(newPod)
@@ -347,7 +347,8 @@ func podUpdatePredicate(r *EvalHubEvaluationJobFailureReconciler) predicate.Pred
 			}
 			// Enqueue when transitioning into an operator-only failure state, or when a pod
 			// first enters a grace-gated state so the reconciler can schedule a grace-period requeue.
-			return (!podIndicatesOperatorOnlyFailure(oldPod) && podIndicatesOperatorOnlyFailure(newPod)) ||
+			return (!podWasEvicted(oldPod) && podWasEvicted(newPod)) ||
+				(!podIndicatesOperatorOnlyFailure(oldPod) && podIndicatesOperatorOnlyFailure(newPod)) ||
 				(!podIsUnschedulable(oldPod) && podIsUnschedulable(newPod)) ||
 				(!podMayBeVolumeMountStuck(oldPod) && podMayBeVolumeMountStuck(newPod)) ||
 				(!podHasImagePullBackOff(oldPod) && podHasImagePullBackOff(newPod))
@@ -748,6 +749,15 @@ func (r *EvalHubEvaluationJobFailureReconciler) assessJobFailure(ctx context.Con
 			continue
 		}
 		matchedOwner++
+		// A replacement Pod can still succeed until the Job is terminal.
+		if podWasEvicted(pod) && jobConditionTrue(job.Status.Conditions, batchv1.JobFailed) {
+			detail := fmt.Sprintf("pod %s: %s", pod.Name, pod.Status.Reason)
+			if message := strings.TrimSpace(pod.Status.Message); message != "" {
+				detail += ": " + message
+			}
+			parts = append(parts, detail)
+			continue
+		}
 		if assessment.exitCode == 0 {
 			assessment.exitCode, _ = exitCodeFromPod(pod)
 		}
@@ -789,6 +799,10 @@ func (r *EvalHubEvaluationJobFailureReconciler) assessJobFailure(ctx context.Con
 	assessment.failed = len(parts) > 0
 	assessment.err = firstErr
 	return assessment
+}
+
+func podWasEvicted(pod *corev1.Pod) bool {
+	return pod.Status.Phase == corev1.PodFailed && pod.Status.Reason == "Evicted"
 }
 
 func podIndicatesOperatorOnlyFailure(pod *corev1.Pod) bool {

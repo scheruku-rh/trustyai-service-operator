@@ -375,6 +375,49 @@ func TestJobFailureReconciler_OOMKill_EmitsEventAndPatchesJob(t *testing.T) {
 	assert.NoError(t, err, "job should be retained after successful failure sync")
 }
 
+func TestJobFailureReconciler_EvictedPodReportsFailureAfterJobFails(t *testing.T) {
+	srv, requests := capturingEvalHubServer(t)
+	ns := "tenant-ns"
+	job := evalHubEvaluationJob("eval-job-evicted", ns, map[string]string{
+		evalHubInstanceNameLabel:      "evalhub-1",
+		evalHubInstanceNamespaceLabel: "control-ns",
+	})
+	failedStatus := job.Status
+	failedStatus.Conditions[0].Reason = "BackoffLimitExceeded"
+	job.Status = batchv1.JobStatus{Active: 1}
+	pod := oomKilledAdapterPod(job.Name, ns, job.UID)
+	pod.Status = corev1.PodStatus{
+		Phase:   corev1.PodFailed,
+		Reason:  "Evicted",
+		Message: "The node was low on resource: ephemeral-storage.",
+	}
+	eh := readyEvalHubCR("evalhub-1", "control-ns", srv.URL)
+	fc := fake.NewClientBuilder().WithScheme(jobFailureLifecycleScheme(t)).
+		WithObjects(eh, job, pod).WithStatusSubresource(job).Build()
+	r, _ := buildJobFailureReconciler(fc, ns)
+	ctx := context.Background()
+	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(job)}
+
+	_, err := r.Reconcile(ctx, req)
+	require.NoError(t, err)
+	require.Empty(t, requests, "an evicted pod may still be replaced while the Job is active")
+
+	require.NoError(t, fc.Get(ctx, req.NamespacedName, job))
+	job.Status = failedStatus
+	require.NoError(t, fc.Status().Update(ctx, job))
+	_, err = r.Reconcile(ctx, req)
+	require.NoError(t, err)
+	select {
+	case payload := <-requests:
+		require.NotNil(t, payload.BenchmarkStatusEvent)
+		require.NotNil(t, payload.BenchmarkStatusEvent.ErrorMessage)
+		assert.Contains(t, payload.BenchmarkStatusEvent.ErrorMessage.Message, "Evicted")
+		assert.Contains(t, payload.BenchmarkStatusEvent.ErrorMessage.Message, "ephemeral-storage")
+	default:
+		t.Fatal("expected EvalHub failure event for the evicted pod")
+	}
+}
+
 // TestJobFailureReconciler_MissingBenchmarkAnnotation_SkipsPost verifies that the operator does not
 // fall back to the sanitized benchmark_id label when the original EvalHub benchmark ID annotation is missing.
 func TestJobFailureReconciler_MissingBenchmarkAnnotation_SkipsPost(t *testing.T) {
